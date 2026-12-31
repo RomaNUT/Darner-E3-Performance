@@ -1,6 +1,5 @@
 name: Trim4 Windows x64
 on:
-  public:
   workflow_dispatch:
   push:
     branches: [main]
