@@ -1,0 +1,66 @@
+name: Trim4 Windows x64
+on:
+  public:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - '*.patch'
+      - '*.py'
+      - 'build.ps1'
+      - '.github/workflows/trim4.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event.repository.private == false
+    permissions:
+      contents: read
+    runs-on: windows-2022
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: rustup toolchain install 1.98.1-x86_64-pc-windows-msvc --profile minimal
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}/e3-build/launcher-target
+            ${{ runner.temp }}/e3-build/native-target
+          key: trim4-win2022-1.98.1-${{ hashFiles('prepare.py') }}-${{ hashFiles('*.patch', 'build.ps1') }}
+          restore-keys: |
+            trim4-win2022-1.98.1-${{ hashFiles('prepare.py') }}-
+      - name: Test, build and verify both embedded native files
+        shell: pwsh
+        run: ./build.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Darner-E3-Trim4-windows-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  preview:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Attach the successful build to a tagged preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name Darner-E3-Trim4-windows-x64 --dir dist
+          (cd dist && sha256sum --check SHA256SUMS && zip -q ../Darner-E3-Trim4-windows-x64.zip ./*)
+          gh release create "$GITHUB_REF_NAME" Darner-E3-Trim4-windows-x64.zip --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --prerelease

@@ -1,0 +1,83 @@
+--- a/native/crates/darner-pc/src/render/files.rs
++++ b/native/crates/darner-pc/src/render/files.rs
+@@ -2040,6 +2040,7 @@
+     /// Makes the snapshots' memory and gives it back, until the process ends. A chunk takes Windows and the driver milliseconds, and a peak wants a
+     /// dozen: neither the books, which the engine's threads need for every view, nor the thread that sends textures to the card may wait for that.
+     pub(crate) fn work_keeps(&self) {
++        tracing::info!("E3-Trim4 active: idle snapshot trim up to 4 chunks per 250 ms, full trim under pressure");
+         let mut tidied = Instant::now();
+         loop {
+             let some: Vec<Aside> = {
+@@ -2054,7 +2055,8 @@
+             let captures: Vec<Capture> = some.into_iter().filter_map(|a| self.set_aside(a)).collect();
+             captures.into_iter().for_each(|c| self.card.send_capture(c));
+             if tidied.elapsed() >= ASIDE_TIDY {
+-                self.card.snapshot_trim();
++                // Spread idle heap releases across ticks. Requests for room still trim in full.
++                self.card.snapshot_trim_batch(4);
+                 tidied = Instant::now();
+             }
+         }
+--- a/native/crates/darner-pc/src/render/files_card.rs
++++ b/native/crates/darner-pc/src/render/files_card.rs
+@@ -1446,9 +1446,21 @@
+ 
+     /// Drops snapshot chunks nobody holds any of any more.
+     pub(super) fn snapshot_trim(&self) {
++        self.snapshot_trim_batch(usize::MAX);
++    }
++
++    /// The idle worker may retire fewer chunks while within budget. A lowered limit wins.
++    pub(super) fn snapshot_trim_batch(&self, max_chunks: usize) {
+         let gone: Vec<Arc<Chunk>> = {
+             let mut state = lock(&self.snapshots.state);
+-            let empty: Vec<u64> = state.chunks.iter().filter(|(_, c)| c.used == 0 && Arc::strong_count(&c.chunk) == 1).map(|(&id, _)| id).collect();
++            let count = if state.bytes > state.limit { usize::MAX } else { max_chunks };
++            let empty: Vec<u64> = state
++                .chunks
++                .iter()
++                .filter(|(_, c)| c.used == 0 && Arc::strong_count(&c.chunk) == 1)
++                .take(count)
++                .map(|(&id, _)| id)
++                .collect();
+             let mut gone = Vec::new();
+             for id in empty {
+                 if let Some(c) = state.chunks.remove(&id) {
+@@ -2216,6 +2228,37 @@
+     use super::super::files_tiles::tests::{described, painted};
+     use super::super::testgpu::Gpu;
+     use super::*;
++
++    #[test]
++    fn idle_trim_obeys_the_batch_and_a_lowered_limit() {
++        let Some(gpu) = Gpu::get() else { return };
++        let card = Card::new(&gpu.device).expect("a card");
++        let size = SNAPSHOT_CHUNK;
++        card.snapshot_set_limit(8 * size);
++        let allocate = || {
++            (0..6)
++                .map(|_| card.snapshot_alloc(size).expect("a snapshot"))
++                .collect::<Vec<_>>()
++        };
++        let blocks = allocate();
++        let held = blocks[0].clone();
++        drop(blocks);
++        card.snapshot_trim_batch(4);
++        assert_eq!(card.snapshot_stats(), (2 * size, size));
++        card.snapshot_trim_batch(4);
++        assert_eq!(card.snapshot_stats(), (size, size));
++        drop(held);
++        card.snapshot_trim();
++        assert_eq!(card.snapshot_stats(), (0, 0));
++        drop(allocate());
++        card.snapshot_set_limit(0);
++        card.snapshot_trim_batch(4);
++        assert_eq!(card.snapshot_stats(), (0, 0));
++        card.snapshot_set_limit(8 * size);
++        drop(allocate());
++        card.snapshot_trim();
++        assert_eq!(card.snapshot_stats(), (0, 0));
++    }
+ 
+     #[test]
+     fn stretches_are_dealt_out_the_shortest_first_and_join_again() {

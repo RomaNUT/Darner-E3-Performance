@@ -1,0 +1,12 @@
+/work/
+/dist/
+/Run/
+**/target/
+*.exe
+*.dll
+*.pdb
+*.zip
+*.log
+*.dmp
+*.tar.gz
+.env*
