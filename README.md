@@ -6,6 +6,8 @@ An experimental community patch for [Darner](https://git.gtahub.st/TrustNo1/Darn
 Trim4 changes how the renderer retires unused RAM buffers that hold texture snapshots.
 The aim is to reduce long frames. The effect on frame times still needs in-game testing.
 
+[Журнал разработки на русском](docs/DEVLOG.md) · [Session data](docs/sessions.csv) · [Long frames in the baseline run](docs/p1-frames.csv)
+
 ## What changes
 
 Every 250 ms the background worker can release up to four empty, unreferenced chunks
