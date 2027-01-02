@@ -59,4 +59,78 @@ fn repeated_batches_reclaim_only_empty_chunks() {
  }
 }
 '''
+policy = Path('darner/native/crates/darner-pc/src/render/e3_pool.rs').read_text(encoding="utf-8")
+s += """
+mod e3_pool {
+    use std::sync::atomic::AtomicU64;
+    pub static CREATED: AtomicU64 = AtomicU64::new(0);
+    pub static RELEASED: AtomicU64 = AtomicU64::new(0);
+    pub static REUSED: AtomicU64 = AtomicU64::new(0);
+    pub fn released(_:usize,_:u64,_:std::time::Duration,_:&str){}
+""" + policy[policy.index('pub(super) fn spare'):policy.index('pub(super) static REUSED')] + """
+}
+#[test]
+fn idle_reuse_allows_second_capture_then_returns_memory() {
+ let card=Card::default();
+ let size=SNAPSHOT_CHUNK;
+ card.snapshot_set_limit(2*size);
+ let a=card.snapshot_alloc(512).unwrap();
+ let id=a.chunk_id;
+ drop(a);
+ card.snapshot_retire(4,true);
+ assert_eq!(card.snapshot_stats(),(size,0));
+ let b=card.snapshot_alloc(512).unwrap();
+ assert_eq!(b.chunk_id,id);
+ let reader=b.chunk().clone();
+ drop(b);
+ card.snapshot_set_limit(0);
+ card.snapshot_retire(4,true);
+ assert_eq!(card.snapshot_stats(),(size,0));
+ drop(reader);
+ card.snapshot_retire(4,true);
+ assert_eq!(card.snapshot_stats(),(0,0));
+}
+#[test]
+fn dedicated_blocks_and_forced_reclamation() {
+ let card=Card::default();
+ let size=SNAPSHOT_CHUNK;
+ card.snapshot_set_limit(4*size);
+ let a=card.snapshot_alloc(512).unwrap();
+ let b=card.snapshot_alloc(size+512).unwrap();
+ drop((a,b));
+ card.snapshot_retire(4,true);
+ assert_eq!(card.snapshot_stats(),(size,0));
+ card.snapshot_trim();
+ assert_eq!(card.snapshot_stats(),(0,0));
+}
+#[test]
+fn idle_guard_respects_both_headrooms_and_fails_closed() {
+ let g=1u64<<30;
+ assert!(e3_pool::spare(true,Some((4*g,4*g,32*g))));
+ assert!(!e3_pool::spare(false,Some((8*g,8*g,32*g))));
+ assert!(!e3_pool::spare(true,Some((4*g-1,8*g,32*g))));
+ assert!(!e3_pool::spare(true,Some((8*g,4*g-1,32*g))));
+ assert!(!e3_pool::spare(true,None));
+}
+#[test]
+fn repeated_fill_expire_does_not_grow_or_exceed_the_cap() {
+ let card=Card::default();
+ let size=SNAPSHOT_CHUNK;
+ card.snapshot_set_limit(8*size);
+ for _ in 0..100 {
+   let v:Vec<_>=(0..16).map(|_|card.snapshot_alloc(size/2).unwrap()).collect();
+   assert!(card.snapshot_alloc(512).is_err());
+   drop(v);
+   card.snapshot_retire(4,true);
+   assert_eq!(card.snapshot_stats(),(8*size,0));
+ }
+ assert_eq!(card.snapshots.next.load(Relaxed),8);
+ card.snapshot_retire(4,false);
+ assert_eq!(card.snapshot_stats(),(4*size,0));
+ card.snapshot_set_limit(size);
+ card.snapshot_retire(4,true);
+ assert_eq!(card.snapshot_stats(),(0,0));
+}
+"""
+s=s.replace('super::e3_pool::','e3_pool::')
 Path('logic.rs').write_text(s.replace('pub(super)','pub(crate)'),encoding='utf-8')

@@ -19,11 +19,11 @@ def windows_x64(path):
 
 
 exe = windows_x64(launcher)
-if b"v2026.12.30.01-E3-Trim4-RC2" not in exe:
+if b"v2026.12.30.01-E3-1.2.0-RC1" not in exe:
     raise SystemExit("Missing build label")
 for name in ["darner_native.dll", "darner-native.exe"]:
     part = windows_x64(Path("native-target") / target / name)
-    if name.endswith(".dll") and b"E3-Trim4 active" not in part:
+    if name.endswith(".dll") and any(token not in part for token in [b"E3-120-RC1", b"E3 pool release", b"E3 MARK", b"E3 pool counters"]):
         raise SystemExit("Missing patch marker")
     if name.endswith(".dll"):
         ids = checked(Path("usual.bin").read_bytes(), USUAL)

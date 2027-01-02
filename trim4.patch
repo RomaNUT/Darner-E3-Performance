@@ -324,3 +324,287 @@
              r.programs.ahead(&before);
              let began = Instant::now();
              let usual = r.programs.usual(&lists, &before);
+--- a/native/crates/darner-pc/src/render/mod.rs
++++ b/native/crates/darner-pc/src/render/mod.rs
+@@ -148,6 +148,7 @@
+ mod trial;
+ mod usual;
+ mod e3_preload;
++mod e3_pool;
+ mod tick;
+ mod turns;
+ pub(crate) mod views;
+--- /dev/null
++++ b/native/crates/darner-pc/src/render/e3_pool.rs
+@@ -0,0 +1,63 @@
++//! E3 1.2.0. No extra memory is allocated up front. Options apply to this process only.
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++#[derive(Debug, Copy, Clone)]
++pub(super) struct Policy {
++    pub reuse: bool,
++    pub ttl: u64,
++    pub mib: u64,
++}
++
++pub(super) fn policy() -> &'static Policy {
++    static POLICY: OnceLock<Policy> = OnceLock::new();
++    POLICY.get_or_init(|| Policy {
++        reuse: std::env::var("DARNER_E3_REUSE").as_deref() == Ok("1"),
++        ttl: match std::env::var("DARNER_E3_TTL").as_deref() {
++            Ok("60") => 60,
++            Ok("90") => 90,
++            _ => 30,
++        },
++        mib: match std::env::var("DARNER_E3_CACHE").as_deref() {
++            Ok("4096") => 4096,
++            Ok("2048") => 2048,
++            _ => 1024,
++        },
++    })
++}
++
++pub(super) fn spare(reuse: bool, free: Option<(u64, u64, u64)>) -> bool {
++    reuse && free.is_some_and(|(ram, commit, _)| ram.min(commit) >= 4 << 30)
++}
++
++pub(super) static REUSED: AtomicU64 = AtomicU64::new(0);
++pub(super) static CREATED: AtomicU64 = AtomicU64::new(0);
++pub(super) static RELEASED: AtomicU64 = AtomicU64::new(0);
++
++pub(super) fn sample() {
++    let (ram, commit, _) = super::host_cache::free_memory().unwrap_or_default();
++    tracing::info!("E3 pool counters: new={} reused_empty={} released={} free_mib={} commit_free_mib={}",
++        CREATED.load(Relaxed), REUSED.load(Relaxed), RELEASED.load(Relaxed), ram >> 20, commit >> 20);
++}
++
++pub(super) fn released(count: usize, bytes: u64, elapsed: std::time::Duration, reason: &str) {
++    RELEASED.fetch_add(count as u64, Relaxed);
++    tracing::info!("E3 pool release: frame={} reason={reason} chunks={count} bytes={bytes} drop_us={}",
++        super::frames::so_far(), elapsed.as_micros());
++}
++
++// Only the Scroll Lock key. A held press never repeats, including across focus changes.
++pub(super) fn marker() {
++    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SCROLL};
++    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
++    static LAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    // SAFETY: this is a read of one non-text key and the foreground window's process ID.
++    let down = unsafe { GetAsyncKeyState(VK_SCROLL as i32) } < 0;
++    if LAST.swap(down, Relaxed) || !down { return; }
++    let mut pid = 0;
++    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid); }
++    if pid == std::process::id() {
++        tracing::info!("E3 MARK: frame={}", super::frames::so_far());
++        sample();
++    }
++}
+--- a/native/crates/darner-pc/src/render/files_card.rs
++++ b/native/crates/darner-pc/src/render/files_card.rs
+@@ -1407,6 +1407,9 @@
+             if !large
+                 && let Some(at) = c.free.take_aligned(bytes, PLACEMENT)
+             {
++                if c.used == 0 {
++                    super::e3_pool::REUSED.fetch_add(1, Relaxed);
++                }
+                 c.used += bytes;
+                 found = Some((id, at, c.chunk.clone()));
+                 break;
+@@ -1439,6 +1442,7 @@
+         let Some(offset) = free.take_aligned(bytes, PLACEMENT) else {
+             return Err("no room in a snapshot chunk".into());
+         };
++        super::e3_pool::CREATED.fetch_add(1, Relaxed);
+         state.bytes += chunk.bytes;
+         state.chunks.insert(chunk_id, PoolChunk { chunk: chunk.clone(), free, used: bytes });
+         Ok(Arc::new(SnapshotBlock { pool: self.snapshots.clone(), chunk_id, chunk, offset, bytes }))
+@@ -1451,12 +1455,23 @@
+ 
+     /// The idle worker may retire fewer chunks while within budget. A lowered limit wins.
+     pub(super) fn snapshot_trim_batch(&self, max_chunks: usize) {
++        self.snapshot_retire(max_chunks, false);
++    }
++
++    /// Keep reusable ordinary chunks only on idle passes with headroom. Explicit
++    /// reclamation, shrinking budgets and live GPU readers take precedence.
++    pub(super) fn snapshot_retire(&self, max_chunks: usize, reuse: bool) {
++        let reason;
+         let gone: Vec<Arc<Chunk>> = {
+             let mut state = lock(&self.snapshots.state);
+-            let count = if state.bytes > state.limit { usize::MAX } else { max_chunks };
++            let over = state.bytes > state.limit;
++            let count = if over { usize::MAX } else { max_chunks };
++            let keep = reuse && !over && max_chunks != usize::MAX;
++            reason = if over { "over" } else if count == usize::MAX { "explicit" } else if keep { "idle-large" } else { "idle" };
+             let empty: Vec<u64> = state
+                 .chunks
+                 .iter()
++                .filter(|(_, c)| !keep || c.chunk.bytes != SNAPSHOT_CHUNK)
+                 .filter(|(_, c)| c.used == 0 && Arc::strong_count(&c.chunk) == 1)
+                 .take(count)
+                 .map(|(&id, _)| id)
+@@ -1470,7 +1485,13 @@
+             }
+             gone
+         };
+-        drop(gone);
++        if !gone.is_empty() {
++            let count = gone.len();
++            let bytes = gone.iter().map(|c| c.bytes).sum::<u64>();
++            let start = Instant::now();
++            drop(gone);
++            super::e3_pool::released(count, bytes, start.elapsed(), reason);
++        }
+     }
+ 
+     /// Every snapshot chunk there is: its number, its bytes, and those dealt out of it.
+--- a/native/crates/darner-pc/src/render/files.rs
++++ b/native/crates/darner-pc/src/render/files.rs
+@@ -66,6 +66,7 @@
+ const ASIDE_MANY: usize = 64;
+ /// The books are held for so many entries of the RAM cache at a time while it gets smaller.
+ const CLEARED_AT_ONCE: usize = 64;
++const SAID_AT_ONCE: usize = 256;
+ /// How many bytes of textures leaving VRAM may wait in VRAM for their snapshot copy at the same time.
+ const CAPTURE_PENDING_MAX: u64 = 256 << 20;
+ 
+@@ -259,6 +260,7 @@
+ }
+ 
+ /// How long a snapshot stays when the texture is not evicted from the card again.
++#[cfg(test)]
+ const HOST_TTL: Duration = Duration::from_secs(30);
+ /// At most so many expired names are remembered for [`HostCache::expired_asked`].
+ const EXPIRED_KEYS: usize = 4096;
+@@ -461,7 +463,7 @@
+         let Some((old_order, last_tick, resident)) = self.entries.get(&id).map(|e| (e.order, e.last_tick, e.resident)) else {
+             return false;
+         };
+-        if tick.saturating_sub(last_tick) >= HOST_TTL.as_secs() {
++        if tick.saturating_sub(last_tick) >= super::e3_pool::policy().ttl {
+             if let Some(e) = self.unlink(id) {
+                 self.expired += 1;
+                 self.expired_bytes += e.bytes;
+@@ -497,7 +499,7 @@
+     fn expire(&mut self, tick: u64, released: &mut Vec<Arc<HostSnapshot>>) {
+         let mut changed = false;
+         while let Some((&(last, _), &id)) = self.lru.first_key_value() {
+-            if tick.saturating_sub(last) < HOST_TTL.as_secs() {
++            if tick.saturating_sub(last) < super::e3_pool::policy().ttl {
+                 break;
+             }
+             if let Some(e) = self.unlink(id) {
+@@ -566,7 +568,7 @@
+     /// See [`Chunks::cheapest`].
+     fn cheapest(&self, card: &[(u64, u64, u64)], may: impl Fn(u64, u64) -> bool) -> Option<(u64, Vec<(Name, Key)>)> {
+         let held = |id: &(Name, Key)| self.entries.get(id).is_none_or(|e| Arc::strong_count(&e.snap) > 1 || e.snap.place().is_some_and(|p| p.2));
+-        self.chunks.cheapest(card, self.tick(), HOST_TTL.as_secs(), may, held)
++        self.chunks.cheapest(card, self.tick(), super::e3_pool::policy().ttl, may, held)
+     }
+ 
+     /// Those of these that still lie in this chunk, out of the cache.
+@@ -1225,7 +1227,7 @@
+             let mut released = Vec::new();
+             let mut books = self.books();
+             let tick = books.store.host.tick();
+-            if tick.saturating_sub(done.tick) >= HOST_TTL.as_secs() {
++            if tick.saturating_sub(done.tick) >= super::e3_pool::policy().ttl {
+                 books.store.host.skip();
+                 books.store.host.publish();
+                 drop(snap);
+@@ -2040,7 +2042,8 @@
+     /// Makes the snapshots' memory and gives it back, until the process ends. A chunk takes Windows and the driver milliseconds, and a peak wants a
+     /// dozen: neither the books, which the engine's threads need for every view, nor the thread that sends textures to the card may wait for that.
+     pub(crate) fn work_keeps(&self) {
+-        tracing::info!("E3-Trim4 active: idle snapshot trim up to 4 chunks per 250 ms, full trim under pressure");
++        let policy = super::e3_pool::policy();
++        tracing::info!("E3-Trim4 active: E3-120-RC1 reuse={} cache_mib={} ttl_s={} idle_batch=4", policy.reuse, policy.mib, policy.ttl);
+         let mut tidied = Instant::now();
+         loop {
+             let some: Vec<Aside> = {
+@@ -2056,7 +2059,8 @@
+             captures.into_iter().for_each(|c| self.card.send_capture(c));
+             if tidied.elapsed() >= ASIDE_TIDY {
+                 // Spread idle heap releases across ticks. Requests for room still trim in full.
+-                self.card.snapshot_trim_batch(4);
++                let keep = super::e3_pool::spare(policy.reuse, host_cache::free_memory());
++                self.card.snapshot_retire(4, keep);
+                 tidied = Instant::now();
+             }
+         }
+@@ -2175,18 +2179,21 @@
+         Seen::Here { what: shown(&tex, words), coming }
+     }
+ 
+-    /// What the books say of the textures a slot shows, for the log.
++    /// What the books say of the textures a slot shows, for the log. All of them are gone through, some ten thousands, and when Windows has put that memory
++    /// away it takes seconds. So the books are held for a few at a time, and whoever draws has another thread ask.
+     pub(crate) fn said_of(&self, slot: u32) -> String {
+-        let books = self.books();
+-        let of = books.all.iter().filter_map(|(_, r)| r.as_deref()).filter_map(|r| r.slots.get(&slot).map(|s| (r, s.0)));
+-        let all: Vec<String> = of
+-            .map(|(r, turn)| {
++        let mut all: Vec<String> = Vec::new();
++        for first in (0..).step_by(SAID_AT_ONCE) {
++            let books = self.books();
++            let Some(some) = books.all.get(first..).filter(|left| !left.is_empty()) else { break };
++            let of = some.iter().take(SAID_AT_ONCE).filter_map(|(_, r)| r.as_deref()).filter_map(|r| r.slots.get(&slot).map(|s| (r, s.0)));
++            all.extend(of.map(|(r, turn)| {
+                 let own = r.own.as_ref().map(|p| format!(", the title's own at {:#x} (again: {}, left: {})", p.address, p.again, p.left));
+                 let shown = r.shown.as_ref().map(|t| t.held);
+                 let (what, open) = (&r.key[2..10], r.changes.iter().map(|c| (c.first, c.open, c.issued)).collect::<Vec<_>>());
+                 format!("turn {turn}, {what:?} shown from {shown:?}, {} on their way, {} came, changes {open:?}{}", r.flying, r.came, own.unwrap_or_default())
+-            })
+-            .collect();
++            }));
++        }
+         if all.is_empty() { "of nobody's".into() } else { all.join("; ") }
+     }
+ 
+--- a/native/crates/darner-pc/src/render/host_cache.rs
++++ b/native/crates/darner-pc/src/render/host_cache.rs
+@@ -165,7 +165,7 @@
+ }
+ 
+ /// What this PC has free now, in physical memory and commit, and its physical memory in all.
+-fn free_memory() -> Option<(u64, u64, u64)> {
++pub(super) fn free_memory() -> Option<(u64, u64, u64)> {
+     // SAFETY: a plain question with a structure that says how large it is.
+     let said = unsafe {
+         let mut all: MEMORYSTATUSEX = std::mem::zeroed();
+@@ -206,7 +206,14 @@
+ /// Bytes the RAM→VRAM cache may hold now, with `used` already kept by it.
+ pub(crate) fn allowed_bytes(used: u64) -> u64 {
+     let (avail_phys, avail_page, total_phys) = free_memory().unwrap_or((0, 0, 0));
+-    allowed_for(CHOICE.load(Relaxed), avail_phys, avail_page, total_phys, used)
++    let choice = CHOICE.load(Relaxed);
++    // The E3 launch template requires 1024. Off and every other explicit F1 choice win.
++    let policy = super::e3_pool::policy();
++    if choice == 1024 * MIB && policy.mib > 1024 {
++        let safe = avail_phys.min(avail_page).saturating_add(used).saturating_sub(4 << 30);
++        return (policy.mib * MIB).min(safe);
++    }
++    allowed_for(choice, avail_phys, avail_page, total_phys, used)
+ }
+ 
+ #[cfg(test)]
+--- a/native/crates/darner-pc/src/render/frames.rs
++++ b/native/crates/darner-pc/src/render/frames.rs
+@@ -224,6 +224,7 @@
+ 
+ /// It shows another one.
+ pub(super) fn shown() {
++    super::e3_pool::marker();
+     static RATE: Mutex<Option<Rate>> = Mutex::new(None);
+     let (now, drawn) = (Instant::now(), DRAWN.load(Relaxed));
+     #[cfg(feature = "bench-remote")]
+@@ -258,6 +259,7 @@
+         tracing::info!("{line}{memory}; the driver's own threads worked {:.1} ms a second lately{pc}", super::driver::lately());
+     }
+     if let Some(past) = past {
++        super::e3_pool::sample();
+         let memory = super::card::memory();
+         let all = with_generated().map_or(String::new(), |n| format!("; {n} fps with generated ones"));
+         let speed = speed(past.gone);

@@ -8,6 +8,34 @@ The aim is to reduce long frames. The effect on frame times still needs in-game 
 
 [Журнал разработки на русском](docs/DEVLOG.md) · [Session data](docs/sessions.csv) · [Long frames in the baseline run](docs/p1-frames.csv)
 
+## Performance 1.2.0 RC1
+
+Based on Trim4 RC2. The Windows artifact includes the executable and source package.
+To enable the experiment, set the following variables in the launching process.
+Keep the saved host cache setting at 1024 MiB. The options leave the saved preference intact.
+
+| Option | Test | Control | Larger cache |
+| --- | --- | --- | --- |
+| DARNER_E3_REUSE | 1 | 0 | 1 |
+| DARNER_E3_CACHE | 1024 | 1024 | 4096 |
+| DARNER_E3_TTL | 30 | 30 | 90 |
+
+Without options the control policy applies. Intermediate settings of 2048 MiB and
+60 seconds are supported. The cache option overrides only a 1024 MiB menu choice.
+The menu shows the saved value. Read the actual budget from the native log.
+The extra capacity is allocated on demand with a 4 GiB physical and commit reserve.
+Idle cleanup can retain empty 16 MiB blocks for reuse while both have 4 GiB free.
+Shrinking the budget or explicit reclamation overrides retention. This can increase
+resident memory, driver work and pressure. An empty pool need not shrink to zero.
+A reuse counter tracks allocations in previously empty blocks, including immediate reuse.
+
+Press Scroll Lock in the foreground to write an E3 MARK line. This also toggles the
+system's Scroll Lock state. Compare E3 pool release timestamps and counters with mapping
+stalls and frame times. drop_us is CPU time spent dropping the selected references.
+GPU completion may be later. No gameplay or performance gain is asserted.
+A bounded 256-entry diagnostic scan was adapted from Darner v2027.01.01.01.
+The RT budget policy, renderer and distance settings remain on the December baseline.
+
 ## Trim4 RC2 · Extended Preload
 
 This build keeps the December 30 renderer and its cache format. The build reuses
@@ -31,7 +59,7 @@ Check `E3-RC2 preload` in the native log. Keep the executable path, GPU driver
 and cache directory stable. Darner may check or finish missing pipelines on launch.
 There is no need to clear existing caches. The driver can invalidate them.
 
-## What changes
+## Control policy
 
 Every 250 ms the background worker can release up to four empty, unreferenced chunks
 while the pool is within budget. A lowered budget takes priority. Explicit calls to
@@ -81,7 +109,7 @@ To reuse the distributed source archive offline, place it
 at `e3-build/upstream.tar.gz` in a fresh temporary directory,
 put the included `usual.bin` and `render.pipelines` alongside the archive,
 set `RUNNER_TEMP` accordingly and provide the locked Cargo dependencies locally.
-Use `-TestOnly` to run the three simulated pool tests and three preload policy tests.
+Use `-TestOnly` to run the seven simulated pool tests and three preload policy tests.
 These test lifetime and budget behavior. They cannot establish GPU performance.
 
 ## License

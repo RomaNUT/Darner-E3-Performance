@@ -6,8 +6,8 @@ $root = $PSScriptRoot
 $work = Join-Path ([IO.Path]::GetTempPath()) ('e3-' + [guid]::NewGuid().ToString('N').Substring(0,8))
 if ($env:RUNNER_TEMP) { $work = Join-Path $env:RUNNER_TEMP 'e3-build' }
 $env:RUSTUP_TOOLCHAIN = '1.98.1-x86_64-pc-windows-msvc'
-$env:DARNER_BUILD = 'v2026.12.30.01-E3-Trim4-RC2'
-$env:DARNER_COMMIT = 'ff37fe3ab4c2653c641c1792d7e5d363b0c464c4+e3trim4rc2'
+$env:DARNER_BUILD = 'v2026.12.30.01-E3-1.2.0-RC1'
+$env:DARNER_COMMIT = 'ff37fe3ab4c2653c641c1792d7e5d363b0c464c4+e3120rc1'
 $target = 'x86_64-pc-windows-msvc'
 function Invoke-BuildStep {
     param([string]$Tool, [string[]]$Params)
