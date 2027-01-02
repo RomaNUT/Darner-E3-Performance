@@ -8,6 +8,29 @@ The aim is to reduce long frames. The effect on frame times still needs in-game 
 
 [Журнал разработки на русском](docs/DEVLOG.md) · [Session data](docs/sessions.csv) · [Long frames in the baseline run](docs/p1-frames.csv)
 
+## Trim4 RC2 · Extended Preload
+
+This build keeps the December 30 renderer and its cache format. The build reuses
+the matching upstream PSO identifiers and descriptor list. See [preload.py](preload.py)
+for the exact release and SHA-256 checks. No upstream executable is run at build time.
+The 5,047 identifiers describe candidates. The log reports how many match,
+are already in local history, and are actually requested.
+
+The default 8,192 limit can rise to 12,288 with at least 30 GiB of installed
+and 10 GiB of available physical RAM at launch. An explicit pipeline limit
+still wins. On a 32 GiB PC the normal preload target is 15/16 of the limit.
+The first 7,680 personal entries retain priority. Beyond the original personal
+preload, at most 64 additional requests are issued per batch, with 6 GiB of
+available RAM reserved and an allowance for pending work. Supplemental submission
+ends after 20 seconds or on memory pressure. This is a startup guard, not a
+guarantee of free RAM during gameplay.
+
+Successful waits of at least 50 ms feed a local, bounded file
+`e3-wait50-v1.bin` next to `drawn.bin` for priority on later launches.
+Check `E3-RC2 preload` in the native log. Keep the executable path, GPU driver
+and cache directory stable. Darner may check or finish missing pipelines on launch.
+There is no need to clear existing caches. The driver can invalidate them.
+
 ## What changes
 
 Every 250 ms the background worker can release up to four empty, unreferenced chunks
@@ -56,8 +79,9 @@ pwsh -File ./build.ps1
 Output goes to `dist/`. The script prints the temporary build directory.
 To reuse the distributed source archive offline, place it
 at `e3-build/upstream.tar.gz` in a fresh temporary directory,
+put the included `usual.bin` and `render.pipelines` alongside the archive,
 set `RUNNER_TEMP` accordingly and provide the locked Cargo dependencies locally.
-Use `-TestOnly` to run the three pool tests with simulated D3D12 allocation.
+Use `-TestOnly` to run the three simulated pool tests and three preload policy tests.
 These test lifetime and budget behavior. They cannot establish GPU performance.
 
 ## License

@@ -81,3 +81,246 @@
  
      #[test]
      fn stretches_are_dealt_out_the_shortest_first_and_join_again() {
+--- a/native/crates/darner-pc/src/render/mod.rs
++++ b/native/crates/darner-pc/src/render/mod.rs
+@@ -147,6 +147,7 @@
+ mod tokens;
+ mod trial;
+ mod usual;
++mod e3_preload;
+ mod tick;
+ mod turns;
+ pub(crate) mod views;
+--- /dev/null
++++ b/native/crates/darner-pc/src/render/e3_preload.rs
+@@ -0,0 +1,86 @@
++//! E3 Trim4 RC2. The personal list stays first. Supplemental work is optional.
++use std::collections::HashSet;
++use std::io::{Read, Write};
++use std::path::Path;
++use std::sync::OnceLock;
++use std::sync::mpsc::{self, SyncSender};
++
++pub(super) const FLOOR_MIB: u64 = 6 * 1024;
++pub(super) const BATCH: usize = 64;
++const MAX_IDS: usize = 8192;
++static SLOW: OnceLock<SyncSender<u128>> = OnceLock::new();
++
++// Treat one queued PSO as 1 MiB of pending demand. Windows reports physical
++// availability, not the combined page file and physical commit limit.
++pub(super) fn room(free_mib: u64, pending: u64, left: usize) -> usize {
++    let budget = free_mib.saturating_sub(FLOOR_MIB).saturating_sub(pending);
++    left.min(BATCH).min(budget as usize)
++}
++
++pub(super) fn ceiling(normal: usize, total: u64, free: u64) -> usize {
++    if normal == 8192 && total >= 30 << 30 && free >= 10 << 30 { 12_288 } else { normal }
++}
++
++fn ids(bytes: &[u8]) -> HashSet<u128> {
++    bytes.chunks_exact(16).take(MAX_IDS).map(|id| u128::from_le_bytes(id.try_into().unwrap())).collect()
++}
++
++// The render thread only offers an ID after a slow wait. File IO runs elsewhere.
++// This sidecar never replaces drawn.bin or the driver's cache.
++pub(super) fn history(folder: &Path) -> HashSet<u128> {
++    let path = folder.join("e3-wait50-v1.bin");
++    let mut bytes = Vec::new();
++    if let Ok(meta) = path.symlink_metadata() {
++        if !meta.is_file() || meta.len() >= (16 * MAX_IDS) as u64 || meta.len() % 16 != 0 {
++            if meta.is_file() && meta.len() == (16 * MAX_IDS) as u64 {
++                return std::fs::read(path).map(|b| ids(&b)).unwrap_or_default();
++            }
++            return HashSet::new();
++        }
++        let Ok(file) = std::fs::File::open(&path) else { return HashSet::new() };
++        if file.take((16 * MAX_IDS) as u64).read_to_end(&mut bytes).is_err() { return HashSet::new(); }
++    }
++    let old = ids(&bytes);
++    let mut seen = old.clone();
++    let (send, receive) = mpsc::sync_channel::<u128>(128);
++    let writer = move || {
++        let mut left = MAX_IDS - bytes.len() / 16;
++        for id in receive {
++            if !seen.insert(id) { continue; }
++            if left == 0 { break; }
++            let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { break };
++            if f.write_all(&id.to_le_bytes()).is_err() { break; }
++            left -= 1;
++        }
++    };
++    if std::thread::Builder::new().name("e3-waits".into()).spawn(writer).is_ok() { let _ = SLOW.set(send); }
++    old
++}
++
++pub(super) fn note(id: u128) {
++    if let Some(tx) = SLOW.get() { let _ = tx.try_send(id); }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test] fn capacity() {
++        assert_eq!(ceiling(8192, 32 << 30, 18 << 30), 12288);
++        assert_eq!(ceiling(8192, 32 << 30, 9 << 30), 8192);
++        assert_eq!(ceiling(8192, 24 << 30, 16 << 30), 8192);
++        assert_eq!(ceiling(4096, 32 << 30, 18 << 30), 4096);
++    }
++    #[test] fn physical_guard() {
++        assert_eq!(room(6144, 0, 900), 0);
++        assert_eq!(room(0, 0, 900), 0);
++        assert_eq!(room(6200, 56, 100), 0);
++        assert_eq!(room(6200, 50, 100), 6);
++        assert_eq!(room(12500, 0, 8000), 64);
++        assert_eq!(room(12500, 0, 1), 1);
++    }
++    #[test] fn waits() {
++        let mut b = 42u128.to_le_bytes().repeat(2);
++        b.extend_from_slice(&[1, 2]);
++        assert_eq!(ids(&b), HashSet::from([42]));
++    }
++}
+--- a/native/crates/darner-pc/src/render/pipelines.rs
++++ b/native/crates/darner-pc/src/render/pipelines.rs
+@@ -205,7 +205,7 @@
+ }
+ 
+ /// This PC's memory, and what is free of it. (0: not known.)
+-fn memory() -> (u64, u64) {
++pub(super) fn memory() -> (u64, u64) {
+     // SAFETY: a plain question; the structure says how large it is.
+     unsafe {
+         let mut all: MEMORYSTATUSEX = std::mem::zeroed();
+--- a/native/crates/darner-pc/src/render/programs.rs
++++ b/native/crates/darner-pc/src/render/programs.rs
+@@ -128,21 +128,52 @@
+         Programs { drawn, ..self }
+     }
+ 
+-    /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
++    // Keep the original personal preload. Larger histories use guarded batches below.
++    fn initial(&self) -> usize {
++        at_start(self.pipelines.most().min(8192), super::pipelines::much_memory() && nearly_all())
++    }
++
+     pub(crate) fn ahead(&self, before: &[Wanted]) {
+-        before.iter().take(at_start(self.pipelines.most(), super::pipelines::much_memory() && nearly_all())).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+-    }
+-
+-    /// Makes what runs usually draw with ([`super::usual`]), as far as the room of [`Self::ahead`] goes, behind the `before` of this PC's own runs.
+-    /// How many that are.
++        for (of, quad) in before.iter().take(self.initial()) { drop(self.pipelines.prepare(of, *quad)); }
++    }
++
++    // Only the background pc-ahead worker waits. A draw can promote a queued PSO as usual.
+     pub(crate) fn usual(&self, lists: &[std::path::PathBuf], before: &[Wanted]) -> usize {
+-        let room = (self.pipelines.most() * 3 / 4).saturating_sub(before.len());
+-        let mut all = super::usual::wanted(lists, before);
+-        // (One that is not on disk would be compiled beside the game. That is for the step before play.)
+-        all.retain(|(of, quad)| self.pipelines.missing(of, *quad).is_ok_and(|(what, _)| what == super::pipelines::Missing::Nothing));
+-        all.truncate(room);
+-        all.iter().for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+-        all.len()
++        let most = self.pipelines.most();
++        let limit = at_start(most, super::pipelines::much_memory() && nearly_all());
++        let initial = self.initial().min(before.len());
++        let overlap = super::usual::overlap(before);
++        let mut extra = super::usual::wanted(lists, before);
++        let matched = extra.len();
++        extra.retain(|(p, q)| self.pipelines.missing(p, *q).is_ok_and(|(m, _)| m == super::pipelines::Missing::Nothing));
++        let personal = before.len().min(limit);
++        let eligible = (personal - initial) + extra.len().min(limit.saturating_sub(personal));
++        let mut candidates = before.iter().skip(initial).chain(extra.iter()).take(eligible);
++        let started = Instant::now();
++        let mut queued = 0usize;
++        let mut reason = "complete";
++        let mut free = super::pipelines::memory().1 >> 20;
++        let mut low = free;
++        while queued < eligible {
++            if started.elapsed() > Duration::from_secs(20) { reason = "time"; break; }
++            let pending = self.waiting();
++            if pending > 32 {
++                std::thread::sleep(Duration::from_millis(5));
++                continue;
++            }
++            free = super::pipelines::memory().1 >> 20;
++            low = low.min(free);
++            let n = super::e3_preload::room(free, pending, eligible - queued);
++            if n == 0 { reason = "physical-memory"; break; }
++            for (p, q) in candidates.by_ref().take(n) {
++                drop(self.pipelines.prepare(p, *q));
++                queued += 1;
++            }
++        }
++        let own = personal.min(initial + queued);
++        let more = initial + queued - own;
++        tracing::info!("E3-RC2 preload: limit={most} target={limit} history={} own_requested={own} usual_ids={} overlap={overlap} matched={matched} disk_ready={} extra_requested={more} free_mib={free} min_sample_mib={low} stop={reason}", before.len(), super::usual::count(), extra.len());
++        more
+     }
+ 
+     /// Has the driver compile what is in this PC's own list ([`super::met`]) and not kept yet: some pipelines more after each run. How many that were.
+@@ -243,7 +274,11 @@
+         let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
+         self.counts.standing.fetch_sub(1, Relaxed);
+         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+-        slow::spent(On::Programs, began.elapsed());
++        let elapsed = began.elapsed();
++        slow::spent(On::Programs, elapsed);
++        if there && elapsed >= Duration::from_millis(50) {
++            super::e3_preload::note(super::ahead::name_of(&p.of, quad));
++        }
+         if !there {
+             // (Whoever asks only once would else never hear why.)
+             made.failed().inspect(|why| self.say(why));
+--- a/native/crates/darner-pc/src/render/usual.rs
++++ b/native/crates/darner-pc/src/render/usual.rs
+@@ -12,6 +12,13 @@
+ 
+ /// The names, sixteen bytes each. A build may have none.
+ const NAMES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/usual.bin"));
++
++pub(super) fn count() -> usize { NAMES.len() / 16 }
++
++pub(super) fn overlap(before: &[Wanted]) -> usize {
++    let names: HashSet<_> = NAMES.as_chunks::<16>().0.iter().map(|n| Name::from_le_bytes(*n)).collect();
++    before.iter().filter(|(of, quad)| names.contains(&name_of(of, *quad))).count()
++}
+ 
+ /// The pipelines of `lists` that have these names, but for those of `before`; in the names' order.
+ pub(super) fn wanted(lists: &[PathBuf], before: &[Wanted]) -> Vec<Wanted> {
+--- a/native/crates/darner-pc/src/render/start.rs
++++ b/native/crates/darner-pc/src/render/start.rs
+@@ -132,7 +132,10 @@
+     super::rr::made::if_wanted(&places.programs.with_file_name("render.raw.pack"));
+     let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("DARNER_PC_RENDER_SWAP").map(Into::into)).with_raw(&places.programs.with_file_name("render.raw.pack")).with_more(&places.more()));
+     super::rr::raw_is_there(pack.any_raw());
+-    let most = std::env::var("DARNER_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
++    let most = std::env::var("DARNER_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| {
++        let (total, free) = super::pipelines::memory();
++        super::e3_preload::ceiling(kept_here(), total, free)
++    });
+     let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).without(broken(&device, folder.as_deref())).guarded(without_it);
+     let space = Arc::new(Space::new(&device)?);
+     let near = rest_near(crate::engine::threads::one_queue(), card::radeon().is_some(), std::env::var("DARNER_PC_RENDER_NEAR").ok().as_deref());
+@@ -203,7 +206,7 @@
+     if !handles::answer(files, Writer::new(views, r.engine.views)) {
+         return Err("PC renderer: it is there already".into());
+     }
+-    if let Some(folder) = folder {
++    if let Some(folder) = folder.clone() {
+         let (known, r) = (known(places), r.clone());
+         // (Behind what draws wait for, on the threads that make those.)
+         thread("pc-met".into(), Box::new(move || {
+@@ -276,6 +279,12 @@
+     {
+         let (r, own, lists) = (r.clone(), prepare::own_list(places), known(places));
+         let ahead = move || {
++            let mut before = before;
++            let slow = folder.as_deref().map(super::e3_preload::history).unwrap_or_default();
++            if !slow.is_empty() {
++                before.sort_by_cached_key(|(p, q)| !slow.contains(&super::ahead::name_of(p, *q)));
++            }
++            tracing::info!("E3-RC2 slow IDs from previous runs: {}", slow.len());
+             r.programs.ahead(&before);
+             let began = Instant::now();
+             let usual = r.programs.usual(&lists, &before);
